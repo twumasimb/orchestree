@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "orchestree"
+version = "0.2.0"
+description = "LLM-powered workflow orchestration using behavior trees"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Twumasi Mensah-Boateng" }]
+requires-python = ">=3.10"
+dependencies = [
+    "litellm>=1.0.0",
+]
+keywords = ["llm", "agents", "behavior-trees", "orchestration", "planning", "tools"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/twumasimb/orchestree"
+Repository = "https://github.com/twumasimb/orchestree"
+Issues = "https://github.com/twumasimb/orchestree/issues"
+
+[dependency-groups]
+test = ["pytest>=8.0"]
+lint = ["ruff>=0.17,<0.18"]
+typing = ["pyright>=1.1.400"]
+dev = [
+    { include-group = "test" },
+    { include-group = "lint" },
+    { include-group = "typing" },
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/orchestree"]
+
+[tool.pytest.ini_options]
+# Bare `pytest` runs only the offline tests. Live tests: `make integration_tests`.
+testpaths = ["tests/unit_tests"]
+
+[tool.ruff]
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.10"
+include = ["src"]
+typeCheckingMode = "basic"

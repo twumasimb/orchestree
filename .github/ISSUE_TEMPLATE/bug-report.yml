@@ -1,0 +1,38 @@
+name: Bug report
+description: Something in Orchestree does not work as documented.
+labels: [bug]
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Smallest code that shows it
+      description: Tools, task and inputs. Use a fixed `plan=` tree if the bug is in execution, so it does not depend on the model.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Error or output
+      description: The traceback, or `result.diagnostics()` for a run that stopped. Remove API keys.
+      render: text
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      placeholder: claude-haiku-5-5
+  - type: textarea
+    id: versions
+    attributes:
+      label: Versions
+      description: Output of `python -c "import orchestree, litellm, sys; print(orchestree.__version__, litellm.__version__, sys.version)"`
+      render: text
+    validations:
+      required: true

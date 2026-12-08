@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use Orchestree in your research, please cite it as below."
+type: software
+title: "Orchestree: LLM-powered workflow orchestration using behavior trees"
+authors:
+  - family-names: Mensah-Boateng
+    given-names: Twumasi
+version: 0.2.0
+license: MIT
+repository-code: "https://github.com/twumasimb/orchestree"
+keywords:
+  - large language models
+  - behavior trees
+  - tool use
+  - planning
