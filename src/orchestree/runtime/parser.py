@@ -17,6 +17,11 @@ class BTParser:
         self.strict_paths = strict_paths
 
     def parse(self, bt_json: dict, logger: Optional["OrchestratorLogger"] = None, _depth: int = 0) -> Node:
+        node = self._parse(bt_json, logger=logger, _depth=_depth)
+        node.spec = bt_json
+        return node
+
+    def _parse(self, bt_json: dict, logger: Optional["OrchestratorLogger"] = None, _depth: int = 0) -> Node:
         """Parse behavior tree JSON into Node objects.
 
         Args:
@@ -80,7 +85,8 @@ class BTParser:
             tool = self.tools[tool_name]
             params = bt_json.get("params", {})
             output_key = bt_json.get("output_key", None)
-            return ActionNode(tool, params, output_key=output_key, strict_paths=self.strict_paths)
+            return ActionNode(tool, params, output_key=output_key, strict_paths=self.strict_paths,
+                              ensures=bt_json.get("ensures") or None)
 
         elif node_type == "CONDITION":
             condition = bt_json.get("cond", None)

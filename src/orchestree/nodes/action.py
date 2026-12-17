@@ -6,10 +6,13 @@ from ..blackboard import Blackboard, describe_miss, resolve_path, split_path
 from ..node import Node
 from ..status import NodeStatus
 from ..tool import Tool
+from ..verification import ClauseResult, preview
 
 _PATH_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*((\.[A-Za-z0-9_-]+)|(\[-?\d+\]))+$")
 _MISSING = object()
 LITERAL = "$literal"
+# In an ensures clause, the node's own output key: "$out" or "$out.status".
+OUT = "$out"
 
 
 class UnresolvedPath(KeyError):
@@ -36,16 +39,30 @@ class ActionNode(Node):
         params: dict,
         output_key: str | None = None,
         name: str | None = None,
-        strict_paths: bool = False
+        strict_paths: bool = False,
+        ensures: list[dict] | None = None,
     ):
         """strict_paths: a string that is a path into an existing blackboard key
         ("hits.results.0") but does not resolve raises, naming what exists,
-        instead of being passed on as a literal string. Off by default."""
+        instead of being passed on as a literal string. Off by default.
+
+        ensures: clauses in the CONDITION language ({"op", "key", "value"})
+        that must hold on the blackboard after this node writes its result.
+        "$out" in a key stands for the node's own output key. A violated
+        clause fails the node; its result stays on the blackboard.
+        """
         super().__init__(name or tool.name)
         self.tool = tool
         self.params = params
         self.output_key = output_key
         self.strict_paths = strict_paths
+        self.ensures = [dict(c) for c in (ensures or [])]
+        # With remember on (set by recovery), a node that already ran returns
+        # its earlier status when the tree is ticked again: no tool call, no
+        # new trace entry, its blackboard write stays. forget() clears it.
+        self.remember = False
+        self._outcome: NodeStatus | None = None
+
         # Only parameters without a default are auto-filled from same-named
         # blackboard keys. A default the planner left alone stays the default:
         # an unrelated key "k" must not change top_k(k=3).
@@ -55,6 +72,18 @@ class ActionNode(Node):
                                and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)]
         except (TypeError, ValueError):
             self._auto_fill = list(tool.signature)
+
+    def tick(self, blackboard: Blackboard) -> NodeStatus:
+        if self.remember and self._outcome is not None:
+            return self._outcome
+        status = super().tick(blackboard)
+        if self.remember:
+            self._outcome = status
+        return status
+
+    def forget(self) -> None:
+        """Run this node again on the next tick (a retry)."""
+        self._outcome = None
 
     def _resolve_path(self, blackboard: Blackboard, path_string: str):
         """
@@ -173,6 +202,18 @@ class ActionNode(Node):
                 blackboard.set(result_key, result, source=self.name)
 
             self._details = {"tool": self.tool.name, "output_key": self.output_key}
+            results = self._verify(kwargs, result, blackboard)
+            if results:
+                self._details["checks"] = [r.to_dict() for r in results]
+            violated = [r for r in results if not r.held]
+            if violated:
+                # The result stays on the blackboard as evidence; the node fails so
+                # a SELECTOR can try another way. A declared status alone keeps
+                # its 0.2 error_type, ToolStatus.
+                only_status = all(r.kind == "status" for r in violated)
+                self._details.update(error="; ".join(r.message for r in violated),
+                                     error_type="ToolStatus" if only_status else "ContractViolation")
+                return NodeStatus.FAILURE
             return NodeStatus.SUCCESS
 
         except Exception as e:  # noqa: BLE001  a tool error fails this node
@@ -180,3 +221,71 @@ class ActionNode(Node):
             self._details = {"tool": self.tool.name, "output_key": self.output_key,
                              "error": str(e), "error_type": type(e).__name__}
             return NodeStatus.FAILURE
+
+    # ------------------------------------------------------------ verification
+
+    @property
+    def result_key(self) -> str:
+        """The key this node writes: its output_key, or '<tool>_result'."""
+        return self.output_key or f"{self.tool.name}_result"
+
+    def resolve_out(self, key: str) -> str:
+        """'$out' and '$out.<path>' name this node's own output key."""
+        if key == OUT:
+            return self.result_key
+        if key.startswith((OUT + ".", OUT + "[")):
+            return self.result_key + key[len(OUT):]
+        return key
+
+    def _verify(self, kwargs: dict, result, blackboard: Blackboard) -> list[ClauseResult]:
+        """Every check on this call, in order: the tool's declared failure
+        statuses, the tool author's checks, then the planner's ensures clauses.
+
+        All of them run even after one fails, so the report shows every
+        problem. A check that raises counts as violated: a bug in a check must
+        not let an unchecked result through.
+        """
+        out: list[ClauseResult] = []
+        tool = self.tool
+        statuses = getattr(tool, "failure_statuses", None)
+        if statuses:
+            bad = tool.failed_status(result)
+            seen = result.get(tool.status_key) if isinstance(result, dict) else None
+            out.append(ClauseResult(
+                kind="status", name=f"{tool.status_key} not in {sorted(statuses)}",
+                held=bad is None, node=self.name, seen=seen, source="tool",
+                message="" if bad is None else (f"{tool.name} returned {tool.status_key} '{bad}', "
+                                                "which the tool declares a failure")))
+        for check in getattr(tool, "checks", ()):
+            name = getattr(check, "__name__", type(check).__name__)
+            try:
+                verdict = check(dict(kwargs), result, blackboard)
+            except Exception as exc:  # noqa: BLE001  a broken check is a violated check
+                verdict = f"check {name} raised {type(exc).__name__}: {exc}"
+            if verdict is None or verdict is True or verdict == "":
+                out.append(ClauseResult(kind="tool_check", name=name, held=True, node=self.name,
+                                        source="tool"))
+            else:
+                message = verdict if isinstance(verdict, str) else f"check {name} returned {verdict!r}"
+                out.append(ClauseResult(kind="tool_check", name=name, held=False, node=self.name,
+                                        source="tool", message=message))
+        if self.ensures:
+            from .condition_evaluator import get_evaluator
+            evaluator = get_evaluator()
+            for clause in self.ensures:
+                key = self.resolve_out(str(clause.get("key", "")))
+                resolved = {**clause, "key": key}
+                label = " ".join(str(p) for p in (clause.get("op"), clause.get("key"),
+                                                  clause.get("value")) if p is not None)
+                seen = blackboard.get(key) if blackboard.has(key) else None
+                try:
+                    held = bool(evaluator.evaluate(blackboard, resolved))
+                    message = "" if held else (
+                        f"ensures {label} does not hold: {key} is {preview(seen, 80)!r}"
+                        if blackboard.has(key) else f"ensures {label} does not hold: {key} does not resolve")
+                except Exception as exc:  # noqa: BLE001  an unevaluable clause is violated
+                    held, message = False, f"ensures {label} could not be evaluated: {exc}"
+                out.append(ClauseResult(kind="ensures", name=label, held=held, node=self.name,
+                                        seen=seen, message=message, source="planner",
+                                        clause=dict(clause)))
+        return out

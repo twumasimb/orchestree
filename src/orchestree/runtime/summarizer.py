@@ -14,6 +14,7 @@ from litellm import completion
 from .. import usage
 from ..blackboard import Blackboard
 from ..llm import completion_text
+from ..verification import CONTRACT_ERRORS
 
 if TYPE_CHECKING:
     from orchestree.runlog import OrchestratorLogger
@@ -96,7 +97,8 @@ class ResponseSummarizer:
     """Synthesizes natural language responses from behavior tree execution results."""
 
     def __init__(self, model: str, provider: str = "litellm", api_key: str | None = None,
-                 answer_instructions: str | None = None, numeric_list_limit: int = 256):
+                 answer_instructions: str | None = None, numeric_list_limit: int = 256,
+                 verify_answers: bool = False):
         """
         Initialize the response summarizer.
 
@@ -114,12 +116,17 @@ class ResponseSummarizer:
                 mean and first few items. A second of audio was 4,000 samples,
                 and the model estimated a frequency from them instead of using
                 the tool's answer. 0 shows every list in full.
+            verify_answers: Ask for a citation block before the answer (see
+                runtime/answer_check.py), and drop the instruction to commit
+                to an answer when execution failed: the answer may be marked
+                unresolved instead.
         """
         self.model = model
         self.provider = provider
         self._api_key = api_key
         self.answer_instructions = answer_instructions
         self.numeric_list_limit = numeric_list_limit
+        self.verify_answers = verify_answers
         # The summary call's error from the last summarize(), or None.
         self.last_error: str | None = None
 
@@ -162,7 +169,10 @@ class ResponseSummarizer:
             node_name = node["node"]
             status = node["status"]
             details = node.get("details") or {}
-            if status == "failure":
+            # A node that failed a declared status or a contract wrote its
+            # result first; that result is still evidence (labelled FAILURE).
+            status_failure = status == "failure" and details.get("error_type") in CONTRACT_ERRORS
+            if status == "failure" and not status_failure:
                 key = "error"
             elif details.get("tool"):
                 key = details.get("output_key") or f"{details['tool']}_result"
@@ -173,7 +183,8 @@ class ResponseSummarizer:
             outputs = {}
             if status == "failure" and details.get("error") is not None:
                 outputs["error"] = details["error"]   # the node's own error, from its trace
-            elif write is not None:
+            if write is not None and (status != "failure" or status_failure):
+                # A failed status or contract still wrote its result: keep it as evidence.
                 outputs[write["key"]] = write["value"]
 
             leaf_data.append({
@@ -254,6 +265,30 @@ class ResponseSummarizer:
                 )
 
         outputs_section = "\n".join(outputs_text) if outputs_text else "No outputs captured"
+
+        if self.verify_answers:
+            from .answer_check import CITATION_INSTRUCTIONS
+            fmt = (f"\n\nRequired answer format (after the block):\n{self.answer_instructions}"
+                   if self.answer_instructions else "")
+            return f"""You are answering a query from the outputs of a behavior tree's actions.
+
+Original User Query:
+{query}
+
+Execution Status: {execution_status.upper()}
+
+Outputs from Executed Actions:
+{outputs_section}
+
+Your task:
+- Answer the user's original query only from the outputs above
+- Do not state anything the outputs do not show
+- If execution was partial or failed, answer only from the evidence that is there; if it does not support an answer, say what is missing and mark the answer unresolved
+- Do not include technical details about the behavior tree itself unless necessary for clarity
+
+{CITATION_INSTRUCTIONS}{fmt}
+
+Generate your response now:"""
 
         if self.answer_instructions:
             return f"""You are synthesizing a response based on the execution of a behavior tree.

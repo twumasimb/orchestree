@@ -4,6 +4,7 @@ from typing import Any
 
 from .blackboard import Blackboard
 from .runlog import ExecutionLog
+from .verification import VerificationReport
 
 
 class ExecutionResult:
@@ -20,6 +21,9 @@ class ExecutionResult:
         error: str | None = None,
         validation=None,
         attempts: list | None = None,
+        verification: VerificationReport | None = None,
+        recoveries: list | None = None,
+        initial_bt_json: dict | None = None,
     ):
         """Execution result with answer and comprehensive logging.
 
@@ -38,6 +42,14 @@ class ExecutionResult:
                 is then a plain list of the outputs, and the trace is complete)
             validation: The PlanValidator report for the executed tree, if any
             attempts: One entry per composition attempt
+            verification: Every check of the run (node checks from the trace,
+                answer checks when answers are verified). None: built from
+                the trace on first use.
+            recoveries: One record per recovery after the tree failed
+                (Orchestrator(recovery=...)): strategy, node, trigger, goal,
+                the subtree or new tree, planner attempts, outcome.
+            initial_bt_json: The tree as first planned, when recovery changed it;
+                bt_json (show_bt) is then the tree as it finally ran.
         """
         self.answer = answer
         self.duration = duration
@@ -50,6 +62,24 @@ class ExecutionResult:
         self.error = error
         self.validation = validation
         self.attempts = attempts or []
+        self._verification = verification
+        self.recoveries = recoveries or []
+        self.initial_bt_json = initial_bt_json if initial_bt_json is not None else bt_json
+
+    @property
+    def verification(self) -> VerificationReport:
+        """Every check the run made, held or not: tool statuses, tool checks,
+        ensures clauses, and the answer checks when answers are verified."""
+        if self._verification is None:
+            self._verification = VerificationReport.from_trace(self._trace)
+        return self._verification
+
+    @property
+    def answer_status(self) -> str | None:
+        """'verified' or 'unresolved' when answers are verified, else None.
+        An unresolved answer is still returned in `answer`; this says that
+        the program could not confirm it from the evidence."""
+        return self.verification.answer_status
 
     @property
     def blackboard(self):
@@ -93,6 +123,8 @@ class ExecutionResult:
             "failed_guards": self.failed_guards,
             "validation": validation.to_dict() if validation is not None else None,
             "composition_attempts": _json_safe(self.attempts),
+            "verification": _json_safe(self.verification.to_dict()),
+            "recoveries": _json_safe(self.recoveries),
             "trace": self.node_trace,
         }
 
@@ -127,7 +159,11 @@ class ExecutionResult:
             return "(No execution log available - logging may be disabled)"
 
         if format == "text":
-            return self.execution_log.to_text(truncate_at=truncate_at, min_level=min_level)
+            text = self.execution_log.to_text(truncate_at=truncate_at, min_level=min_level)
+            lines = self.verification.lines()
+            if lines:
+                text = text.rstrip("\n") + "\n\nVERIFICATION\n" + "\n".join(f"  {x}" for x in lines)
+            return text
         elif format == "jsonl":
             return self.execution_log.to_jsonl(min_level=min_level)
         else:

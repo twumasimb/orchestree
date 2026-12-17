@@ -3,7 +3,7 @@ import json
 import re
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, cast
 
 from litellm import completion
 
@@ -14,7 +14,12 @@ from ..nodes.action import LITERAL
 from ..schema import format_returns
 from ..tool import Tool
 from .inputs import is_hidden, preview
-from .prompts import build_bt_generation_prompt, build_bt_prompt_with_exemplars
+from .prompts import (
+    CONTRACTS_SECTION,
+    build_bt_generation_prompt,
+    build_bt_prompt_with_exemplars,
+    insert_before_tools,
+)
 from .validator import PlanValidator, ValidationReport
 
 if TYPE_CHECKING:
@@ -33,6 +38,7 @@ class BTComposer:
         validator: PlanValidator | None = None,
         repair: bool = True,
         input_preview_chars: int = 80,
+        node_contracts: bool = False,
     ):
         """
         Args:
@@ -56,9 +62,14 @@ class BTComposer:
                 name ends in a credential word (api_token, client_secret,
                 password, api_key, authorization, cookie), or that holds such a
                 key, shows its type only (see planning/inputs.py).
+            node_contracts: Tell the planner it may write "ensures" clauses on
+                ACTION nodes (a NODE CONTRACTS section before the tools; after
+                S when a system prompt is given). Off: the 0.2 prompt, word
+                for word. Clauses in a tree run either way.
         """
         self.model = model
         self.input_preview_chars = input_preview_chars
+        self.node_contracts = node_contracts
         self.api_key = api_key
         self.system_prompt = system_prompt
         self.exemplars = exemplars
@@ -100,6 +111,28 @@ class BTComposer:
         if input_keys is None and inputs:
             input_keys = list(inputs)
         prompt = self._build_prompt(task, tools, input_keys, inputs)
+        return self.generate_from_prompt(prompt, input_keys=input_keys, max_retries=max_retries,
+                                         logger=logger, inputs=inputs)
+
+    _DEFAULT = object()
+
+    def generate_from_prompt(
+        self,
+        prompt: str,
+        input_keys: list | None = None,
+        max_retries: int = 3,
+        logger: Optional["OrchestratorLogger"] = None,
+        inputs: dict | None = None,
+        validator=_DEFAULT,
+        role: str = "composer",
+    ) -> dict:
+        """generate_bt's loop on a prompt built elsewhere (a repair or replan prompt).
+
+        validator: the PlanValidator for this call (default: the composer's own;
+            None: no validation). role: the label in usage records.
+        """
+        validator = cast(PlanValidator | None,
+                         self.validator if validator is BTComposer._DEFAULT else validator)
         self.last_prompt = prompt
         self.last_report = None
         self.last_attempts = []
@@ -125,7 +158,7 @@ class BTComposer:
 
                 started = time.monotonic()
                 response = completion(**kwargs)
-                usage.from_litellm("composer", self.model, response, started)
+                usage.from_litellm(role, self.model, response, started)
                 self.last_response = completion_text(response)
                 bt_json = self._parse_response(response, logger=logger)
 
@@ -152,9 +185,9 @@ class BTComposer:
                     raise ValueError(f"Failed to generate valid BT after {max_retries} attempts: {e!s}")
                 continue
 
-            if self.validator is not None:
-                report = self.validator.validate(bt_json, initial_keys=input_keys or (),
-                                                 inputs=inputs)
+            if validator is not None:
+                report = validator.validate(bt_json, initial_keys=input_keys or (),
+                                            inputs=inputs)
                 self.last_report = report
                 self.last_attempts.append({"attempt": attempt_num, "errors": list(report.errors),
                                            "warnings": list(report.warnings)})
@@ -189,11 +222,15 @@ class BTComposer:
         # Names alone hide defaults and types from the planner, especially
         # optional frame budgets, end times and crop parameters.
         signature = inspect.signature(tool.handler)
+        fails = ""
+        if getattr(tool, "failure_statuses", None):
+            statuses = " | ".join(sorted(tool.failure_statuses))
+            fails = f" Fails (its node returns FAILURE) when {tool.status_key} is {statuses}."
         if tool.returns is None:
-            return f"- {name}{signature}: {tool.description}"
+            return f"- {name}{signature}: {tool.description}{fails}"
         # The declared schema says more than the annotation (-> dict), so it replaces it.
         signature = signature.replace(return_annotation=inspect.Signature.empty)
-        return f"- {name}{signature} -> {format_returns(tool.returns)}: {tool.description}"
+        return f"- {name}{signature} -> {format_returns(tool.returns)}: {tool.description}{fails}"
 
     def _exemplar_block(self, task: str) -> str | None:
         if not self.exemplars:
@@ -243,13 +280,20 @@ class BTComposer:
         exemplar_block = self._exemplar_block(task)
         if self.system_prompt is None:
             if exemplar_block is None:
-                return build_bt_generation_prompt(task, tools_str, blackboard_keys)
-            return build_bt_prompt_with_exemplars(task, tools_str, blackboard_keys, exemplar_block)
+                prompt = build_bt_generation_prompt(task, tools_str, blackboard_keys)
+            else:
+                prompt = build_bt_prompt_with_exemplars(task, tools_str, blackboard_keys,
+                                                        exemplar_block)
+            return insert_before_tools(prompt, CONTRACTS_SECTION) if self.node_contracts else prompt
 
-        if "{tools}" in self.system_prompt:
-            head = self.system_prompt.replace("{tools}", tools_str)
+        system_prompt = self.system_prompt
+        if self.node_contracts:
+            # The section is not a template: its braces must not meet .replace below.
+            system_prompt = system_prompt.rstrip() + "\n\n" + CONTRACTS_SECTION
+        if "{tools}" in system_prompt:
+            head = system_prompt.replace("{tools}", tools_str)
         else:
-            head = self.system_prompt.rstrip() + "\n\nAVAILABLE TOOLS\n" + tools_str
+            head = system_prompt.rstrip() + "\n\nAVAILABLE TOOLS\n" + tools_str
         parts = [head]
         if exemplar_block is not None:
             parts.append(exemplar_block)

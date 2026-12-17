@@ -10,10 +10,13 @@ from .planning.composer import BTComposer
 from .planning.validator import PlanValidator
 from .result import ExecutionResult
 from .runlog import ExecutionLog, LogEvent, OrchestratorLogger, Phase
+from .runtime.answer_check import verify_answer
 from .runtime.engine import ExecutionEngine
 from .runtime.parser import BTParser
+from .runtime.recovery import STRATEGIES, Recovery, tree_to_json
 from .runtime.summarizer import ResponseSummarizer
 from .tool import Tool
+from .verification import ClauseResult, VerificationReport
 
 
 def _as_tools(
@@ -63,6 +66,11 @@ class Orchestrator:
         strict_paths: bool = False,
         input_preview_chars: int = 80,
         numeric_list_limit: int = 256,
+        node_contracts: bool = False,
+        verify_answers: bool = False,
+        answer_verifiers: list[Callable] | None = None,
+        recovery: str | None = None,
+        max_recoveries: int = 2,
     ):
         """Initialize Orchestrator.
 
@@ -106,6 +114,25 @@ class Orchestrator:
             numeric_list_limit: In the summary prompt, a list of more than this
                 many numbers (audio samples, pixel rows) is shown as its length,
                 range, mean and first few items; 0 shows every list in full.
+            node_contracts: Tell the planner it may write "ensures" clauses on
+                ACTION nodes. Clauses in a given tree and tool checks run
+                whether or not this is on; it changes only the planner prompt.
+            verify_answers: The answer step cites the outputs it rests on, and
+                a program checks the citations (runtime/answer_check.py).
+                result.answer_status is then "verified" or "unresolved", and
+                result.answer is the answer without the citation block.
+            answer_verifiers: Checks of the caller's own, run after the built-in
+                answer checks: fn(task, answer, citations, blackboard) -> None
+                or a reason. answer is the block's "answer" field. Giving any
+                turns verify_answers on.
+            recovery: What to do when the whole tree fails (after its own
+                fallbacks): "grow" (the planner writes a subtree in place of
+                the node that failed last, held to that node's goal), "retry"
+                (that ACTION runs again), "replan" (a new tree from the top,
+                keeping the blackboard), or None (stop, as in 0.2). Nodes that
+                already ran are not run again. See runtime/recovery.py.
+            max_recoveries: Recoveries per run (each one planner call plus its
+                repairs for grow and replan).
         """
         if not model:
             raise ValueError("Model name cannot be empty")
@@ -120,6 +147,14 @@ class Orchestrator:
         self.log_callback = log_callback
         self.chat_mode = chat_mode
 
+        self.verify_answers = bool(verify_answers or answer_verifiers)
+        self.answer_verifiers = list(answer_verifiers or [])
+
+        if recovery is not None and recovery not in STRATEGIES:
+            raise ValueError(f"recovery must be one of {STRATEGIES} or None, got {recovery!r}")
+        self.recovery = recovery
+        self.max_recoveries = max_recoveries
+
         self.max_retries = max_retries
         self.exemplars = load_exemplars(exemplars)
         self.validator = (PlanValidator(self.tools, extra=validators)
@@ -130,12 +165,18 @@ class Orchestrator:
                                    exemplar_sampler=exemplar_sampler,
                                    exemplar_renderer=exemplar_renderer,
                                    validator=self.validator, repair=repair,
-                                   input_preview_chars=input_preview_chars)
+                                   input_preview_chars=input_preview_chars,
+                                   node_contracts=node_contracts)
         self.parser = BTParser(tools=self.tools, strict_paths=strict_paths)
         self.engine = ExecutionEngine(timeout=timeout)
+        self.recoverer = (Recovery(recovery, self.composer, self.parser, self.tools,
+                                   max_recoveries=max_recoveries, max_retries=max_retries,
+                                   node_contracts=node_contracts)
+                          if recovery is not None else None)
         self.summarizer = ResponseSummarizer(model=model, provider=provider, api_key=api_key,
                                              answer_instructions=answer_instructions,
-                                             numeric_list_limit=numeric_list_limit)
+                                             numeric_list_limit=numeric_list_limit,
+                                             verify_answers=self.verify_answers)
 
         self._chat_history: list[dict[str, str]] = []
         self._blackboard: Blackboard | None = None
@@ -346,7 +387,19 @@ class Orchestrator:
             blackboard.set(key, value, source="user_input")
 
         logger.set_phase(Phase.EXECUTION)
-        status, trace = self.engine.execute(root_node, blackboard, logger=logger)
+        initial_bt_json, recoveries = bt_json, []
+        if self.recoverer is None:
+            status, trace = self.engine.execute(root_node, blackboard, logger=logger)
+        else:
+            status, root_node, recoveries = self.recoverer.run(root_node, task, blackboard,
+                                                               self.engine, logger=logger)
+            trace = blackboard.get_trace()
+            if recoveries:
+                bt_json = tree_to_json(root_node)
+                _log("section", "RECOVERY")
+                for rec in recoveries:
+                    _log("text", f"{rec['strategy']} at {rec['node']} ({rec['trigger']}): "
+                                 f"{rec.get('outcome')}")
         duration = time.time() - start_time
 
         # Store for external inspection (e.g. UI) even if execution fails
@@ -367,16 +420,9 @@ class Orchestrator:
         logger.set_phase(Phase.SUMMARIZATION)
         _log("section", "SUMMARIZING RESULTS")
 
-        # Use the summarizer to generate a response
-        answer = self.summarizer.summarize(
-            query=task,
-            blackboard=blackboard,
-            execution_status=status.value,
-            logger=logger
-        )
-        # The tree ran and its trace is complete; only the summary call failed,
-        # and the answer is the plain-text fallback.
-        summary_error = self.summarizer.last_error
+        answer, verification, summary_error = self._answer(task, blackboard, status.value, logger)
+        for line in verification.lines():
+            _log("text", line)
 
         _log("section", "RESULT")
         _log("text", str(answer))
@@ -408,7 +454,57 @@ class Orchestrator:
             status=status.value,
             validation=validation,
             attempts=attempts,
+            verification=verification,
+            recoveries=recoveries,
+            initial_bt_json=initial_bt_json,
         )
+
+    def _answer(self, task: str, blackboard: Blackboard, execution_status: str | None,
+                logger=None) -> tuple[Any, VerificationReport, str | None]:
+        """The answer step, and its verification when verify_answers is on.
+
+        Returns (answer, report, summary error or None). The report holds the
+        node checks from the trace, then the answer checks.
+        """
+        answer = self.summarizer.summarize(query=task, blackboard=blackboard,
+                                           execution_status=execution_status, logger=logger)
+        # When the summary call fails, the tree's trace is still complete and
+        # the answer is the plain-text fallback.
+        summary_error = self.summarizer.last_error
+        report = VerificationReport.from_trace(blackboard.get_trace())
+        if not self.verify_answers:
+            return answer, report, summary_error
+        if summary_error:
+            report.results.append(ClauseResult(kind="answer", name="block", held=False,
+                                               source="library",
+                                               message=f"no answer to verify: {summary_error}"))
+            report.answer_status = "unresolved"
+            return answer, report, summary_error
+        answer, report = verify_answer(task, answer, blackboard, self.answer_verifiers, report)
+        if logger:
+            logger.info(event_type="answer_verified",
+                        message=f"Answer {report.answer_status}",
+                        data={"answer_status": report.answer_status,
+                              "reasons": report.unresolved_reasons})
+        return answer, report, summary_error
+
+    def answer(self, task: str, blackboard: Blackboard,
+               execution_status: str | None = None) -> ExecutionResult:
+        """Run only the answer step (and its verification) on a blackboard.
+
+        No tree is composed or executed. With a blackboard rebuilt from a
+        stored run (runtime.replay.replay_blackboard), this re-answers that
+        run with text-only model calls.
+        """
+        if not task or not task.strip():
+            raise ValueError("Task cannot be empty")
+        start = time.time()
+        answer, report, summary_error = self._answer(task, blackboard, execution_status)
+        return ExecutionResult(answer=answer, duration=time.time() - start, bt_json={},
+                               trace=blackboard.get_trace(), blackboard=blackboard,
+                               phase="summarization" if summary_error else "answer",
+                               status=execution_status, error=summary_error,
+                               verification=report)
 
     def chat(
         self,

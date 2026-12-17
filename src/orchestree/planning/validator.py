@@ -13,11 +13,18 @@ Built-in (generic) checks:
   returns     a dotted reference 'key.field.0.sub' fits the output schema
               (Tool.returns) of the tool that wrote 'key'. Skipped for tools
               whose schema is unknown.
+  fields      every field on a node is one orchestree reads. A misspelling of
+              one ('ensure', 'output') is an error, since the field would be
+              ignored; any other unknown field is a warning.
+  ensures     an ACTION's clauses name keys on the blackboard after it runs
+              ('$out' is its own output), fit its tool's returns, and can
+              both hold and fail.
 
 Experiment-specific checks (budgets, producer contracts) are passed in as
 extra validators: callables ``(bt, tools) -> list[str]`` of errors, or
 ``-> (errors, warnings)``.
 """
+import difflib
 import inspect
 import numbers
 import re
@@ -25,8 +32,9 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
 from ..blackboard import split_path
-from ..nodes.action import LITERAL, is_literal
-from ..schema import format_returns, reference_fits
+from ..nodes.action import LITERAL, OUT, is_literal
+from ..nodes.condition_evaluator import OPERATORS_WITH_VALUE, get_evaluator
+from ..schema import _field, format_returns, reference_fits
 from ..tool import Tool
 from .inputs import is_hidden, preview
 
@@ -155,6 +163,56 @@ def _may_be_none(schema) -> bool:
     return isinstance(schema, str) and bool(_NULLABLE_RE.search(schema))
 
 
+# Fields orchestree reads on each node type. NOTE_FIELDS are notes a planner
+# may add (stored trees carry "name" and "reasoning"); they are ignored quietly.
+NODE_FIELDS = {
+    "ACTION": {"type", "tool", "params", "output_key", "ensures"},
+    "CONDITION": {"type", "cond"},
+    "SEQUENCE": {"type", "children"},
+    "SELECTOR": {"type", "children"},
+    "PARALLEL": {"type", "children", "success_policy", "failure_policy"},
+}
+NOTE_FIELDS = {"name", "reasoning", "description", "comment", "note", "notes"}
+
+_ENUM_PART_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+_TYPE_WORDS = {"str", "string", "int", "integer", "float", "number", "bool", "boolean", "dict",
+               "object", "list", "array", "none", "null", "any", "optional"}
+
+
+def iter_nodes(bt) -> Iterable[dict]:
+    if not isinstance(bt, dict):
+        return
+    yield bt
+    for kid in bt.get("children") or []:
+        yield from iter_nodes(kid)
+
+
+def _leaf(schema, steps: list):
+    """The schema at `steps` below the root, or None if unknown or it does not fit."""
+    current = schema
+    for step in steps:
+        if isinstance(current, dict):
+            match = next((k for k in current if _field(k) == str(step)), None)
+            if match is None:
+                return None
+            current = current[match]
+        elif isinstance(current, list):
+            current = current[0] if current else None
+        else:
+            return None
+    return current
+
+
+def _enum(leaf) -> set | None:
+    """The values an enumerated leaf allows ('ok | not_found'), or None if it is a type."""
+    if not isinstance(leaf, str) or "|" not in leaf:
+        return None
+    parts = [p.strip() for p in leaf.split("|")]
+    if all(_ENUM_PART_RE.match(p) and p.lower() not in _TYPE_WORDS for p in parts):
+        return set(parts)
+    return None
+
+
 def iter_actions(bt) -> Iterable[dict]:
     if not isinstance(bt, dict):
         return
@@ -201,6 +259,7 @@ class PlanValidator:
             except Exception as exc:  # noqa: BLE001  shape errors are report lines
                 report.errors.append(f"schema: {exc}")
                 return report
+            self._check_fields(bt, report)
             self._check_tools_and_params(bt, report)
             if report.errors or not flow:
                 return report
@@ -216,6 +275,34 @@ class PlanValidator:
         return report
 
     # ------------------------------------------------------------------ checks
+
+    def _check_fields(self, bt: dict, report: ValidationReport) -> None:
+        """A field orchestree does not read is ignored when the tree runs.
+
+        Close to a field it does read ('ensure', 'output', 'param'): an error,
+        since the planner meant that field and it would silently vanish.
+        Otherwise a warning.
+        """
+        for node in iter_nodes(bt):
+            node_type = str(node.get("type", "")).upper()
+            known = NODE_FIELDS.get(node_type)
+            if known is None:
+                continue
+            label = (f"ACTION {node.get('tool')} -> {node.get('output_key')}"
+                     if node_type == "ACTION" else node_type)
+            for name in node:
+                if name in known or name in NOTE_FIELDS:
+                    continue
+                close = difflib.get_close_matches(str(name), sorted(known - {"type"}), n=1,
+                                                  cutoff=0.6)
+                if close:
+                    report.errors.append(f"{label}: unknown field '{name}'; did you mean "
+                                         f"'{close[0]}'? An unknown field is ignored when the "
+                                         "tree runs")
+                else:
+                    report.warnings.append(f"{label}: field '{name}' is not one orchestree reads "
+                                           f"on a {node_type} ({', '.join(sorted(known))}); it "
+                                           "is ignored")
 
     def _check_tools_and_params(self, bt: dict, report: ValidationReport) -> None:
         n_actions = 0
@@ -365,7 +452,57 @@ class PlanValidator:
                     errors.append(f"{where}: required parameter '{pname}' is missing and cannot "
                                   "be auto-filled from the blackboard")
             producers.setdefault(out_key, name)
+            for clause in node.get("ensures") or []:
+                check_ensures(where, tool, out_key, clause, strict | {out_key}, possible)
             return out_key
+
+        def check_ensures(where: str, tool: Tool, out_key: str, clause: dict,
+                          strict: set, possible: set) -> None:
+            raw = str(clause.get("key", ""))
+            op = str(clause.get("op", "")).lower()
+            value = clause.get("value")
+            label = f"{where} ensures {op} {raw}" + (f" {value!r}" if "value" in clause else "")
+            own = raw == OUT or raw.startswith((OUT + ".", OUT + "["))
+            key = out_key + raw[len(OUT):] if own else raw
+            root = _root(key)
+            if root not in strict and root not in possible:
+                errors.append(f"{label}: '{raw}' is not on the blackboard after this node; use "
+                              f"'{OUT}' or '{OUT}.<field>' for this node's own result")
+                return
+            if root not in strict:
+                warnings.append(f"{label}: '{raw}' may not have been written on this path")
+            if root == out_key:
+                schema = tool.returns
+            else:
+                schema = getattr(self.tools.get(producers.get(root or "", "")), "returns", None)
+            if schema is None:
+                return
+            if _is_path(key):
+                fits, message = reference_fits(schema, key)
+                if not fits:
+                    errors.append(f"{label}: {tool.name if root == out_key else root} returns "
+                                  f"{format_returns(schema)}; {message}")
+                    return
+            # A clause that cannot fail checks nothing; one that cannot hold
+            # fails the node every time.
+            never = None
+            if root == out_key and not _is_path(key) and op in ("exists", "not_exists") \
+                    and not _may_be_none(schema):
+                never = "hold" if op == "not_exists" else "fail"
+            if isinstance(schema, dict) and not _is_path(key) and root in strict \
+                    and op in ("exists", "not_exists"):
+                never = "hold" if op == "not_exists" else "fail"
+            allowed = _enum(_leaf(schema, split_path(key)[1:])) if _is_path(key) else None
+            if allowed is not None and op in ("equals", "not_equals") and isinstance(value, str) \
+                    and value not in allowed:
+                never = "hold" if op == "equals" else "fail"
+            if never == "fail":
+                errors.append(f"{label}: this clause can never fail, so it checks nothing; test a "
+                              "field that can differ, e.g. a status")
+            elif never == "hold":
+                extra = f" (allowed: {', '.join(sorted(allowed))})" if allowed else ""
+                errors.append(f"{label}: this clause can never hold{extra}, so the node would "
+                              "always fail")
 
         def check_condition(node: dict, strict: set, possible: set) -> None:
             cond = node.get("cond") or {}
@@ -485,6 +622,9 @@ def validate_bt_structure(bt_json: dict) -> bool:
         if not isinstance(bt_json["tool"], str):
             raise ValueError("ACTION 'tool' must be a string")
 
+        if "ensures" in bt_json:
+            _validate_ensures(bt_json)
+
     elif node_type == "CONDITION":
         _validate_condition_node(bt_json)
 
@@ -568,23 +708,53 @@ def _validate_condition_node(bt_json: dict) -> None:
             f"CONDITION 'key' must be a string, got {type(condition['key'])}"
         )
 
-    # Validate known operators
-    valid_operators = {
-        "exists", "not_exists",
-        "equals", "not_equals",
-        "gt", "gte", "lt", "lte",
-        "contains",
-        "is_true", "is_false"
-    }
+    _check_operator(condition, "CONDITION")
 
+
+def _validate_ensures(bt_json: dict) -> None:
+    """An ACTION's ensures: a list of conditions in the CONDITION language."""
+    ensures = bt_json["ensures"]
+    tool = bt_json.get("tool")
+    if not isinstance(ensures, list):
+        raise ValueError(  # noqa: TRY004
+            f"ACTION {tool} 'ensures' must be a list of conditions, got {type(ensures).__name__}")
+    for clause in ensures:
+        where = f"ACTION {tool} ensures"
+        if not isinstance(clause, dict):
+            raise ValueError(  # noqa: TRY004
+                f"{where}: each clause must be an object like "
+                f'{{"op": "equals", "key": "$out.status", "value": "ok"}}, got {clause!r}')
+        if "op" not in clause or "key" not in clause:
+            raise ValueError(f"{where}: each clause must have 'op' and 'key', got {clause!r}")
+        if not isinstance(clause["op"], str) or not isinstance(clause["key"], str):
+            raise ValueError(  # noqa: TRY004  structure errors are ValueError
+                f"{where}: 'op' and 'key' must be strings, got {clause!r}")
+        _check_operator(clause, where)
+
+
+def _check_operator(condition: dict, where: str) -> None:
+    """The operator is registered and has the value it compares against.
+
+    Operators registered on the default evaluator count, so a custom operator
+    a caller registered passes too.
+    """
+    valid_operators = set(get_evaluator().operators)
     op = condition["op"].lower()
     if op not in valid_operators:
         raise ValueError(
-            f"CONDITION 'op' must be one of {sorted(valid_operators)}, got '{op}'"
+            f"{where} 'op' must be one of {sorted(valid_operators)}, got '{op}'"
         )
-
-    # Operators that require a 'value' field
-    operators_requiring_value = {"equals", "not_equals", "gt", "gte", "lt", "lte", "contains"}
-
-    if op in operators_requiring_value and "value" not in condition:
-        raise ValueError(f"CONDITION with operator '{op}' must have 'value' field")
+    if op in OPERATORS_WITH_VALUE and "value" not in condition:
+        raise ValueError(f"{where} with operator '{op}' must have 'value' field")
+    if op == "matches":
+        try:
+            re.compile(condition["value"])
+        except (TypeError, re.error) as exc:
+            raise ValueError(f"{where} 'matches' value is not a regular expression: {exc}") from None
+    if op == "between":
+        bounds = condition["value"]
+        if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+                or not all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in bounds)
+                or bounds[0] > bounds[1]):
+            raise ValueError(f"{where} 'between' value must be [low, high] numbers with "
+                             f"low <= high, got {bounds!r}")

@@ -5,11 +5,16 @@ This module provides an extensible operator registry pattern for evaluating
 blackboard conditions without requiring tool calls.
 """
 
+import re
 from collections.abc import Callable
 from typing import Any
 
 from ..blackboard import Blackboard
 from .action import LITERAL, is_literal
+
+# Operators that compare against a "value"; the others ignore it.
+OPERATORS_WITH_VALUE = frozenset({"equals", "not_equals", "gt", "gte", "lt", "lte", "contains",
+                                  "between", "len_gt", "matches"})
 
 
 class ConditionEvaluator:
@@ -17,7 +22,7 @@ class ConditionEvaluator:
     Evaluates conditions against blackboard state using registered operators.
 
     Supports operators: exists, not_exists, equals, not_equals, gt, gte, lt, lte,
-    contains, is_true, is_false.
+    contains, is_true, is_false, between, len_gt, matches.
 
     The operator registry pattern allows easy extension with custom operators.
     """
@@ -49,6 +54,16 @@ class ConditionEvaluator:
         # Boolean checks
         self.register_operator("is_true", self._op_is_true)
         self.register_operator("is_false", self._op_is_false)
+
+        # Range, size and pattern checks (added for node contracts in 0.3)
+        self.register_operator("between", self._op_between)
+        self.register_operator("len_gt", self._op_len_gt)
+        self.register_operator("matches", self._op_matches)
+
+    @property
+    def operators(self) -> list[str]:
+        """The registered operator names."""
+        return sorted(self._operators)
 
     def register_operator(self, name: str, func: Callable) -> None:
         """
@@ -234,6 +249,44 @@ class ConditionEvaluator:
 
         bb_value = blackboard.get(key)
         return not bool(bb_value)
+
+    def _op_between(self, blackboard: Blackboard, key: str, value: Any) -> bool:
+        """Check if value[0] <= blackboard[key] <= value[1] (both ends included)."""
+        if not blackboard.has(key):
+            return False
+        if not isinstance(value, (list, tuple)) or len(value) != 2 or not all(
+                self._is_numeric(v) for v in value):
+            raise TypeError(f"Operator 'between' requires a value [low, high] of numbers. Got {value!r}")
+        bb_value = blackboard.get(key)
+        if not self._is_numeric(bb_value):
+            raise TypeError(f"Operator 'between' requires a numeric key. Got {type(bb_value)}")
+        return value[0] <= bb_value <= value[1]
+
+    def _op_len_gt(self, blackboard: Blackboard, key: str, value: Any) -> bool:
+        """Check if len(blackboard[key]) > value. A missing key or None fails."""
+        if not blackboard.has(key):
+            return False
+        if not self._is_numeric(value):
+            raise TypeError(f"Operator 'len_gt' requires a numeric value. Got {type(value)}")
+        bb_value = blackboard.get(key)
+        if bb_value is None:
+            return False
+        if not hasattr(bb_value, "__len__"):
+            raise TypeError(f"Operator 'len_gt' requires a sized value. Got {type(bb_value)}")
+        return len(bb_value) > value
+
+    def _op_matches(self, blackboard: Blackboard, key: str, value: Any) -> bool:
+        """Check if the regular expression `value` is found in the string blackboard[key]."""
+        if not blackboard.has(key):
+            return False
+        if not isinstance(value, str):
+            raise TypeError(f"Operator 'matches' requires a pattern string. Got {type(value)}")
+        bb_value = blackboard.get(key)
+        if bb_value is None:
+            return False
+        if not isinstance(bb_value, str):
+            raise TypeError(f"Operator 'matches' requires a string key. Got {type(bb_value)}")
+        return re.search(value, bb_value) is not None
 
     # ========================================================================
     # Helper Methods

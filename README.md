@@ -28,6 +28,8 @@ The LLM acts as a workflow designer, creating robust execution plans with proper
 - **State Management**: Blackboard pattern for inter-node communication
 - **Chat Mode**: Persistent state across runs for multi-turn conversations
 - **Full Explainability**: Verbose mode, structured logging, node-level tracing, and blackboard history
+- **Recovery**: When a tree fails, grow it at the failed node, retry, or replan, keeping what already ran
+- **Programmatic Verification**: Tool checks, node contracts (`ensures`) and answer citations, all checked by code, with one report per run
 - **Model Agnostic**: Works with any LLM via [LiteLLM](https://docs.litellm.ai/docs/providers)
 
 ## Installation
@@ -315,6 +317,7 @@ from orchestree import Orchestrator, Exemplar, tool
     description="CLIP-ranked candidate windows from bounded frame sampling",
     returns={"status": "ok | not_found",
              "candidates": [{"timestamp": "float seconds", "score": "float"}]},
+    failure_statuses=["not_found"],   # optional: "not_found" fails the node
 )
 def search_video(video_path: str, query: str) -> dict: ...
 
@@ -334,6 +337,11 @@ result.diagnostics()   # phase, status, first failing node + error, failed guard
 - `returns` is a JSON-like skeleton with type-string leaves (a key ending in
   `?` is optional), or a type string for plain-value tools. The composer prints
   `- search_video(...) -> {status, candidates: [{timestamp, score}]}: ...`.
+- `failure_statuses` (on `@tool`, with `status_key="status"`) names result statuses that mean the
+  tool did not do its job, such as `insufficient_evidence` or `not_found`. A dict result carrying one
+  writes to the blackboard as usual, then its ACTION node returns FAILURE, so a SELECTOR tries its next
+  child. The planner's tool card ends with "Fails (its node returns FAILURE) when status is ...", and
+  the summarizer shows the failure next to the result. Without it, a returned status never fails a node.
 - Blackboard paths are resolved by one resolver everywhere (parameters,
   `Blackboard.get`, CONDITION keys): `a.b`, `a.0`, `a[0]`, `a[-1]`, `a.length`.
 - `PlanValidator` checks node schema, tool names, parameter names, data flow
@@ -354,6 +362,124 @@ result.diagnostics()   # phase, status, first failing node + error, failed guard
 - `answer_instructions` go to the summarizer twice: in its prompt, and as a
   system message. Where they conflict with the prompt's own guidance, they win.
   Where they say nothing, for example about a failed step, that guidance holds.
+
+## Verification
+
+Orchestree can check, in code, that each step did its job and that the answer
+rests on what the steps reported. A program decides every check; no model is
+asked to judge. Everything here is off unless you ask for it, and a tree
+without contracts runs as in 0.2.
+
+**Tool checks** (written by the tool's author). Functions run on every call,
+after the result is written. Each gets the arguments the tool actually
+received, the result and the blackboard, and returns `None` or a reason:
+
+```python
+def both_ends(params, result, blackboard):
+    if (params.get("start") is None) != (params.get("end") is None):
+        return "the window has only one end"
+
+@tool(description="Describe a window of the video", returns=INSPECT_RETURNS,
+      failure_statuses=["insufficient_evidence"], checks=[both_ends])
+def inspect_interval(video_path: str, query: str, start: float | None = None,
+                     end: float | None = None) -> dict: ...
+```
+
+**Node contracts** (written by the planner, or by you in a fixed plan). An
+ACTION may carry `ensures`: conditions, in the CONDITION language, that must
+hold right after it writes its result. `$out` is the node's own output key:
+
+```json
+{"type": "ACTION", "tool": "inspect_interval", "params": {...}, "output_key": "look",
+ "ensures": [{"op": "equals", "key": "$out.status", "value": "ok"},
+             {"op": "len_gt", "key": "$out.observations", "value": 0}]}
+```
+
+`Orchestrator(node_contracts=True)` tells the planner about `ensures` (a NODE
+CONTRACTS section in its prompt); clauses in a tree run either way. Three
+operators were added for clauses and conditions: `between` (`[low, high]`),
+`len_gt` and `matches` (a regular expression).
+
+On an ACTION, the checks run in this order: the declared failure statuses, the
+tool checks, then `ensures`. All of them run, even after one fails. A check
+that raises counts as violated. If any is violated, the node returns FAILURE
+(`error_type` `ContractViolation`; a failure status alone keeps `ToolStatus`),
+its result stays on the blackboard as evidence, and a SELECTOR tries its next
+child.
+
+The plan validator checks `ensures` too: each key must be on the blackboard
+after the node (`$out`, or a key written earlier), a `$out.field` must exist in
+the tool's `returns`, and a clause that can never fail (`exists` on a result
+object) or never hold (`equals $out.status "success"` when `returns` says
+`ok | not_found`) is an error. It also flags fields orchestree does not read on
+a node: a misspelling such as `ensure` or `output` is an error, since the field
+would be ignored; anything else is a warning.
+
+**Answer verification.** With `Orchestrator(verify_answers=True)` the answer
+step writes, before its answer, a JSON block citing the outputs it rests on
+(`{"answer", "status", "citations": [{"key", "quote"}], "computations",
+"conflicts"}`), and no longer is told to commit to an answer when a step
+failed. A program then checks that the block parses; that at least one tool
+output is cited; that each cited key exists and each quote appears in it (case
+and spacing ignored, numbers compared as numbers); that no cited output came
+from a node that failed its contract; that each computation recomputes, with
+operands from the cited outputs or the task; and that the answer step reported
+no conflict. Your own checks run last:
+
+```python
+def option_text_is_cited(task, answer, citations, blackboard):
+    ...  # return None, or a reason
+
+orch = Orchestrator(model=..., tools=[...], answer_instructions=FMT,
+                    answer_verifiers=[option_text_is_cited])   # implies verify_answers
+result = orch.run(task, inputs)
+result.answer_status          # "verified" or "unresolved"; the answer is returned either way
+result.verification.unresolved_reasons
+```
+
+**The report.** `result.verification` holds every check of the run, held or
+not (`kind` is `status`, `tool_check`, `ensures` or `answer`), with the value
+each one saw. It is in `result.diagnostics()["verification"]`, and
+`show_log()` ends with the violated ones.
+
+**Replaying the answer step.** `replay_blackboard(values, trace)` rebuilds a
+blackboard from a stored run (its final values and `diagnostics()["trace"]`),
+and `orch.answer(task, blackboard)` runs only the answer step and its checks on
+it, so answer checks can be measured on old runs with text-only model calls.
+
+## Recovery when the tree fails
+
+By default a tree that fails stops, as in 0.2. With `recovery` set, orchestree
+acts only after the whole tree has failed, so the planner's own fallbacks (the
+later children of its SELECTORs) are tried first. It then changes the tree and
+ticks it again, up to `max_recoveries` times (default 2):
+
+```python
+orch = Orchestrator(model=..., tools=[...], recovery="grow")   # or "retry", "replan"
+result = orch.run(task, inputs)
+result.recoveries        # one record per recovery: node, trigger, goal, subtree, outcome
+result.initial_bt_json   # the tree as planned; result.show_bt() is the tree as it ran
+```
+
+- `grow`: the node that failed last is wrapped as
+  `SELECTOR[node, SEQUENCE[subtree, checks]]`. The planner writes the subtree,
+  seeing the task, the tree, the blackboard, the failed node and why it failed.
+  The subtree must write the failed node's key; the library appends the node's
+  goal as CONDITION checks, so the subtree meets the same contract whether or
+  not the planner wrote it. Before it runs, the subtree is validated: it
+  writes the key on every path, it does not repeat the failed call, its other
+  keys are new, and the tool that writes the key returns the fields later
+  steps read. Errors go back to the planner for repair.
+- `retry`: the failed ACTION runs again, once per recovery.
+- `replan`: the planner writes a new tree from the top, told what failed and
+  shown everything on the blackboard; what the first tree found stays.
+
+A node's goal comes from how it failed: a contract (its key, its `ensures`
+clauses, and "status is not" each declared failure status), a CONDITION (the
+condition itself, as in behavior-tree backchaining), or an error (its key is
+written). Actions that already ran are not run again: they keep their result,
+and only new or retried nodes call tools. `grow` and `replan` cost one planner
+call per recovery, plus repairs (usage role `recovery`).
 
 ## Using API Keys
 
@@ -464,8 +590,9 @@ src/orchestree/
 ├── status.py          # NodeStatus, NodeType
 ├── nodes/             # Sequence, selector, parallel, action, condition
 ├── planning/          # Composer, prompts, plan validator
-├── runtime/           # Parser, engine, summarizer
+├── runtime/           # Parser, engine, summarizer, answer checks, replay, recovery
 ├── schema.py
+├── verification.py    # ClauseResult, VerificationReport
 ├── runlog.py          # ExecutionLog, LogEvent, OrchestratorLogger
 ├── usage.py
 └── mermaid.py
